@@ -47,16 +47,28 @@ class ModuleScriptTests(unittest.TestCase):
         self.assertIn('magiskhide) _rv_out=$(magisk magiskhide ls 2>/dev/null) ;;', self.util)
         self.assertIn('denylist) magisk --denylist rm "$1" >/dev/null 2>&1 ;;', self.util)
         self.assertIn('magiskhide) magisk magiskhide rm "$1" >/dev/null 2>&1 ;;', self.util)
-        # Every --denylist call lives in the backend helpers above.
-        self.assertEqual(self.util.count("magisk --denylist"), 3)
+        # Four --denylist calls: probe, list_has, list_remove and the
+        # read-only dormant-table peek in on_any_hide_list.
+        self.assertEqual(self.util.count("magisk --denylist"), 4)
 
-    def test_external_provider_removes_only_existing_entries(self):
-        body = self.util[self.util.index("drop_from_magisk_lists() {"):]
-        body = body[:body.index("\n}\n")]
-        self.assertIn('list_has "$1" || return 0', body)
-        self.assertIn('list_remove "$1"', body)
-        self.assertLess(body.index("list_has"), body.index("list_remove"))
-        self.assertIn("No hide list command found", body)
+    def test_external_provider_check_is_read_only(self):
+        # External providers never get a list write: warn_on_hide_list only
+        # reads, and the dormant-table peek checks the standard API without
+        # ever calling rm.
+        self.assertNotIn("drop_from_magisk_lists", self.util)
+        body = self.util[self.util.index("on_any_hide_list() {"):]
+        body = body[:body.index("warn_on_hide_list() {")]
+        self.assertIn('list_has "$1" && return 0', body)
+        self.assertNotIn("list_remove", body)
+        self.assertNotIn("magisk --denylist rm", body)
+        warn = self.util[self.util.index("warn_on_hide_list() {"):]
+        warn = warn[:warn.index("\n}\n")]
+        self.assertIn('on_any_hide_list "$1" || return 0', warn)
+        self.assertNotIn("list_remove", warn)
+        self.assertIn("restore its mounts", warn)
+        # The per-app branch for external providers warns, never writes.
+        self.assertIn('warn_on_hide_list "$_rv_pkg" "$_rv_provider"', self.util)
+        self.assertIn("hide lists left untouched", self.util)
 
     def test_config_line_names_root_manager_engine_and_list(self):
         self.assertIn(
@@ -89,7 +101,7 @@ class ModuleScriptTests(unittest.TestCase):
         # visible to it, for no benefit.
         self.assertNotIn("magisk magiskhide add", self.util)
         builtin = self.util[self.util.index('elif [ "$_rv_provider" = "built-in Zygisk" ]; then'):]
-        branch = builtin[:builtin.index("drop_from_magisk_lists")]
+        branch = builtin[:builtin.index("warn_on_hide_list")]
         self.assertIn("! sulist_enforced", branch)
         self.assertIn('list_remove "$_rv_pkg"', branch)
 
@@ -174,6 +186,51 @@ class ModuleScriptTests(unittest.TestCase):
     def test_procs_map_is_renamed_atomically(self):
         self.assertIn('_rv_tmp="$_rv_map.tmp.$$"', self.util)
         self.assertIn('mv -f "$_rv_tmp" "$_rv_map"', self.util)
+
+    def test_mount_sources_are_staged_outside_the_module_tree(self):
+        # The companion resolves the source in the app's namespace, where a
+        # provider may have restored the module mounts: mount from a staged
+        # copy outside /data/adb instead.
+        self.assertIn("REVANCED_STAGE=/data/local/tmp/$REVANCED_ID", self.util)
+        body = self.util[self.util.index("create_procs_map() {"):]
+        self.assertIn('mkdir -p "$REVANCED_STAGE"', body)
+        self.assertIn('_rv_stage_apk="$REVANCED_STAGE/$_rv_pkg.apk"', body)
+        self.assertIn('cp -f "$_rv_apk" "$_rv_stage_apk"', body)
+        self.assertIn('chcon u:object_r:apk_data_file:s0 "$_rv_stage_apk"', body)
+        # The original module APK is no longer the mount source.
+        self.assertNotIn('chcon u:object_r:apk_data_file:s0 "$_rv_apk"', body)
+        self.assertIn('for _rv_str in "$_rv_pkg" "$_rv_stage_apk" "$_rv_base"; do', body)
+        # The count sidecar exists so the status line can report it.
+        self.assertIn('mv -f "$_rv_cnt" "$_rv_map.count"', body)
+        # Uninstall removes the staged copies.
+        self.assertIn('rm -rf "$REVANCED_STAGE"', self.uninstall)
+
+    def test_collection_falls_back_to_the_init_namespace_read_only(self):
+        # A provider can leave the installer shell with a partially restored
+        # view of /data/adb/modules. The fallback reads the init namespace
+        # and never writes anywhere.
+        body = self.util[self.util.index("collect_revanced_modules() {"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("nsenter -t 1 -m -- ls /data/adb/modules", body)
+        self.assertIn("command -v nsenter", body)
+        # The fallback runs only when the local view found nothing.
+        self.assertIn('[ "$_rv_found" = 1 ] && return 0', body)
+        # Warnings go through rv_warn: stderr/logcat, never stdout, so
+        # $(collect_revanced_modules) stays a clean list of paths.
+        self.assertIn("rv_warn ", body)
+        self.assertIn('echo "$REVANCED_ID: $*" >&2', self.util)
+
+    def test_status_line_updates_the_live_description(self):
+        # The module card shows the engine at a glance; the static zip
+        # description is never edited, the live module.prop is rewritten.
+        body = self.util[self.util.index("set_status_line() {"):]
+        self.assertIn("$REVANCED_DIR/module.prop", body)
+        self.assertIn("procs_map.count", body)
+        self.assertIn('s/ · Status:.*$//', body)
+        self.assertIn("description=$_rv_base · Status: $_rv_status", body)
+        self.assertIn("no engine (official modules untouched)", body)
+        for script in (self.service, self.common_service):
+            self.assertIn("set_status_line", script)
 
     def test_service_watches_for_the_delayed_official_mount(self):
         # The official modules mount at boot_completed + ~5s. Watching is

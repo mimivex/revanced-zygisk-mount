@@ -12,6 +12,11 @@
 REVANCED_ID=revanced-zygisk-mount
 REVANCED_DIR=/data/adb/modules/$REVANCED_ID
 REVANCED_STAGED=/data/adb/modules_update/$REVANCED_ID
+# Patched APKs are staged here and the map points at the copies. The
+# companion resolves the source path inside the app's namespace, where an
+# external provider may have restored the module mounts; a source outside
+# /data/adb survives that no matter the order.
+REVANCED_STAGE=/data/local/tmp/$REVANCED_ID
 
 # Magisk defines ui_print only inside the installer. Boot scripts get a
 # logger that also writes to logcat, so the decisions taken at boot
@@ -44,6 +49,16 @@ rv_print() {
 	done
 }
 
+# Warning channel for helpers whose stdout is captured in $(...) pipelines
+# (collect_revanced_modules): writes to stderr and logcat only, so the
+# payload stays clean.
+rv_warn() {
+	echo "$REVANCED_ID: $*" >&2
+	if command -v log >/dev/null 2>&1; then
+		log -t "$REVANCED_ID" "$*" 2>/dev/null || :
+	fi
+}
+
 is_revanced_module() {
 	[ -d "$1" ] || return 1
 	[ -f "$1/module.prop" ] || return 1
@@ -71,10 +86,12 @@ revanced_pkg_name() {
 }
 
 collect_revanced_modules() {
+	_rv_found=0
 	for _rv_path in /data/adb/modules_update/*; do
 		is_revanced_module "$_rv_path" || continue
 		_rv_installed=$(echo "$_rv_path" | sed 's/modules_update/modules/')
 		[ -f "$_rv_installed/remove" ] && continue
+		_rv_found=1
 		echo "$_rv_path"
 	done
 
@@ -83,6 +100,24 @@ collect_revanced_modules() {
 		[ -f "$_rv_path/remove" ] && continue
 		_rv_staged=$(echo "$_rv_path" | sed 's/modules/modules_update/')
 		[ -d "$_rv_staged" ] && continue
+		_rv_found=1
+		echo "$_rv_path"
+	done
+
+	# An external provider can leave this shell with a partially restored
+	# view of /data/adb/modules. Before giving up, ask the init namespace
+	# read-only: it never has that problem.
+	[ "$_rv_found" = 1 ] && return 0
+	command -v nsenter >/dev/null 2>&1 || return 0
+	_rv_init=$(nsenter -t 1 -m -- ls /data/adb/modules 2>/dev/null) || return 0
+
+	for _rv_dir in $_rv_init; do
+		_rv_path=/data/adb/modules/$_rv_dir
+		[ -f "$_rv_path/remove" ] && continue
+		_rv_staged=/data/adb/modules_update/$_rv_dir
+		[ -d "$_rv_staged" ] && continue
+		is_revanced_module "$_rv_path" || continue
+		rv_warn "this shell cannot see all of /data/adb/modules; using the init-namespace view"
 		echo "$_rv_path"
 	done
 }
@@ -169,7 +204,14 @@ create_procs_map() {
 	_rv_moddir=$1
 	_rv_map="$_rv_moddir/procs_map"
 	_rv_tmp="$_rv_map.tmp.$$"
+	_rv_cnt="$_rv_map.count.$$"
 	: >"$_rv_tmp"
+	: >"$_rv_cnt"
+
+	# Refresh the staged copies from scratch: a module that disappeared
+	# takes its copy with it.
+	mkdir -p "$REVANCED_STAGE"
+	rm -f "$REVANCED_STAGE"/*.apk
 
 	collect_revanced_modules | while IFS= read -r _rv_path; do
 		_rv_pkg=$(revanced_pkg_name "$_rv_path")
@@ -186,9 +228,18 @@ create_procs_map() {
 			continue
 		fi
 
-		# The official module never relabels its APK; without this the app
-		# gets an SELinux denial once the APK is bind mounted over base.apk.
-		chcon u:object_r:apk_data_file:s0 "$_rv_apk" 2>/dev/null || true
+		# Stage the patched APK outside the module tree and mount from the
+		# copy: the companion resolves the source in the app's namespace,
+		# where a provider can have restored the module mounts.
+		_rv_stage_apk="$REVANCED_STAGE/$_rv_pkg.apk"
+		if ! cp -f "$_rv_apk" "$_rv_stage_apk"; then
+			rv_print "ERROR: cannot stage $_rv_pkg; skipping"
+			continue
+		fi
+
+		# The staged copy is the mount source; without the base.apk label
+		# the app gets an SELinux denial once it is bind mounted.
+		chcon u:object_r:apk_data_file:s0 "$_rv_stage_apk" 2>/dev/null || true
 
 		_rv_base=$(pm path "$_rv_pkg" 2>/dev/null </dev/null | grep -m1 base | sed 's/^package://')
 		if [ -z "$_rv_base" ]; then
@@ -196,15 +247,17 @@ create_procs_map() {
 			continue
 		fi
 
-		for _rv_str in "$_rv_pkg" "$_rv_apk" "$_rv_base"; do
+		for _rv_str in "$_rv_pkg" "$_rv_stage_apk" "$_rv_base"; do
 			printf '%b%s\0' "\\x$(printf '%02x' "${#_rv_str}")" "$_rv_str" >>"$_rv_tmp"
 		done
+		echo "$_rv_pkg" >>"$_rv_cnt"
 		rv_print "* Applied for $_rv_pkg"
 	done
 	printf '\0' >>"$_rv_tmp"
 
 	# Rename in place so the companion never reads a half written map.
 	mv -f "$_rv_tmp" "$_rv_map"
+	mv -f "$_rv_cnt" "$_rv_map.count"
 }
 
 # `magisk magiskhide sulist` exists only on Kitsune/Magisk Delta. Its exit
@@ -355,25 +408,23 @@ zygisk_provider() {
 	echo "none"
 }
 
-drop_from_magisk_lists() {
-	_rv_backend=$(hide_list_backend)
-	if [ "$_rv_backend" = none ]; then
-		rv_print "* No hide list command found; leaving Magisk lists untouched"
-		return 0
-	fi
-	list_has "$1" || return 0
+# Read-only: is the app on any hide list an external provider could consult?
+# When the applet serves the active SuList, the standard API can still serve
+# a dormant denylist table; providers read the standard list, so check that
+# too. No list is ever written here.
+on_any_hide_list() {
+	list_has "$1" && return 0
+	[ "$(hide_list_backend)" = magiskhide ] || return 1
+	magisk --denylist ls 2>/dev/null | tr '|' '\n' | grep -Fxq "$1"
+}
 
-	list_remove "$1" || return 0
-	if [ "$_rv_backend" = magiskhide ]; then
-		if sulist_enforced; then
-			_rv_name=SuList
-		else
-			_rv_name=MagiskHide list
-		fi
-	else
-		_rv_name=denylist
-	fi
-	rv_print "* Removed $1 from the $_rv_name"
+# Read-only warning for external providers: their app list (Zygisk Next
+# "Unmount Only" reads the manager's list) can restore mounts for a listed
+# app, so say so instead of touching the tables.
+warn_on_hide_list() {
+	on_any_hide_list "$1" || return 0
+	rv_print "  WARNING: $1 is on a hide list; $2 may restore its mounts"
+	rv_print "  for listed apps. Manage the app list in its own UI."
 }
 
 # Makes sure the active Zygisk engine will be injected into the patched apps:
@@ -383,8 +434,9 @@ drop_from_magisk_lists() {
 #    stock Magisk skips Zygisk modules for those targets. The SuList is left
 #    alone: it only decides who can reach root, injection happens either way.
 #  - external provider (Zygisk Next, NeoZygisk, ReZygisk, Treat Wheel, ...):
-#    clear the app from whatever list is active, because the provider ignores
-#    the list but root still follows it
+#    the lists serve their purpose (denying or granting root visibility) and
+#    stay untouched; a read-only check warns when the provider might restore
+#    the mounts of a listed app.
 ensure_zygisk_injection() {
 	_rv_bindir="${MODPATH:-$MODDIR}/bin/$(revanced_arch)"
 	_rv_provider=$(zygisk_provider)
@@ -417,7 +469,7 @@ ensure_zygisk_injection() {
 			_rv_mode="built-in Zygisk: apps removed from the hide list"
 		fi
 	else
-		_rv_mode="$_rv_provider: apps removed from the hide list"
+		_rv_mode="$_rv_provider: hide lists left untouched"
 	fi
 	rv_print "* Mode: $_rv_mode"
 
@@ -449,9 +501,45 @@ ensure_zygisk_injection() {
 				rv_print "* Removed $_rv_pkg from the hide list"
 			fi
 		else
-			drop_from_magisk_lists "$_rv_pkg" "$_rv_provider"
+			warn_on_hide_list "$_rv_pkg" "$_rv_provider"
 		fi
 	done
 
 	return 0
+}
+
+# Rewrites the description of the live module.prop with a status line, so
+# the manager's module card shows the detected engine without opening a log.
+# The static description in the zip stays untouched; the previous status, if
+# any, is stripped first.
+set_status_line() {
+	_rv_prop=$REVANCED_DIR/module.prop
+	[ -f "$_rv_prop" ] || return 0
+
+	_rv_engine=$(zygisk_provider)
+	_rv_count=0
+	if [ -f "$REVANCED_DIR/procs_map.count" ]; then
+		_rv_count=$(wc -l < "$REVANCED_DIR/procs_map.count")
+	fi
+
+	_rv_note=
+	if [ "$_rv_engine" != "none" ] && [ "$_rv_engine" != "built-in Zygisk" ]; then
+		if collect_revanced_modules | while IFS= read -r _rv_path; do
+			_rv_pkg=$(revanced_pkg_name "$_rv_path")
+			[ -n "$_rv_pkg" ] || continue
+			on_any_hide_list "$_rv_pkg" && { echo 1; break; }
+		done | grep -q 1; then
+			_rv_note=" · some apps on a hide list"
+		fi
+	fi
+
+	if [ "$_rv_engine" = "none" ]; then
+		_rv_status="no engine (official modules untouched)"
+	else
+		_rv_status="$_rv_engine, $_rv_count app(s)$_rv_note"
+	fi
+
+	_rv_base=$(grep -m1 '^description=' "$_rv_prop" | cut -d= -f2- | sed 's/ · Status:.*$//')
+	sed -i "s|^description=.*$|description=$_rv_base · Status: $_rv_status|" "$_rv_prop"
+	rv_print "* Status: $_rv_status"
 }

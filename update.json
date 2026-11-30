@@ -1,6 +1,6 @@
 {
-	"version": "v1",
-	"versionCode": 1,
+	"version": "v2",
+	"versionCode": 2,
 	"zipUrl": "https://github.com/mimivex/revanced-zygisk-mount/releases/latest/download/revanced-zygisk-mount.zip",
 	"changelog": "https://raw.githubusercontent.com/mimivex/revanced-zygisk-mount/master/README.md"
 }

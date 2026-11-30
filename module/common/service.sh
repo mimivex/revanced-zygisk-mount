@@ -39,6 +39,9 @@ MAPDIR=$REVANCED_DIR
 # Phase 1: sweep anything left over from the previous boot and write the map.
 create_procs_map "$MAPDIR"
 
+# Show the result on the module card.
+set_status_line
+
 # Phase 2: the official modules mount at boot_completed + ~5s. Some root
 # managers build their module list before the post-fs-data scripts run, so
 # a module disabled there can still mount once. Watch mountinfo for a short

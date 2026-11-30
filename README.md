@@ -16,7 +16,6 @@ This module takes over the job by creating a private namespace and letting the Z
   **APatch**
 - A Zygisk engine
 - The app must already be patched and installed with the "Mount" option through the official ReVanced Manager
-- The patched app must **not** be in the denylist, or Zygisk will not inject into it. If it is, this module removes it and logs that it did during module installation.
 
 If no Zygisk engine is detected, the module leaves the official modules enabled and the global mounts alone, so the app keeps working the stock way. The engine is detected again at every boot, so installing one later only needs a reboot; there is nothing to re-flash.
 
@@ -56,7 +55,7 @@ and boot print the result once, e.g.:
 
 ```text
 * Config: Magisk family (Kitsune-style applet); engine: Zygisk Next; hide list: magiskhide
-* Mode: Zygisk Next: apps removed from the hide list
+* Mode: Zygisk Next: hide lists left untouched
 ```
 
 - **Magisk family**: the common scripts exit immediately when the built-in
@@ -72,10 +71,27 @@ and boot print the result once, e.g.:
   process except the manager, so the SuList is left alone and an app already
   on it stays there. The MagiskHide/denylist is different: stock Magisk skips
   Zygisk modules for those targets, so the app is removed from it when it is
-  listed. With an external provider the app is removed from whatever list is
-  active, the SuList included, because the provider ignores the list but root
-  still follows it. An entry is only removed when it actually exists, and the
-  log names the list it came from.
+  listed.
+- **External providers**: the hide lists are never modified, so they keep
+  meaning what the user configured (deny or allow root visibility). A
+  read-only check warns when an app is on a list the provider could consult
+  to restore its mounts — Zygisk Next's "Unmount Only" mode reads the
+  manager's app list; manage that list from its own WebUI or use its normal
+  mode.
+
+## Mount sources
+
+At boot the patched APKs are copied from the official module directories to
+`/data/local/tmp/revanced-zygisk-mount/`, and the per-process mounts use
+those copies as their source. The companion resolves the source inside the
+app's own mount namespace, where a provider may have restored the module
+mounts; a source outside `/data/adb` is immune to that, so the per-process
+mount works regardless of the provider's app list. The copies are refreshed
+at every boot and removed on uninstall.
+
+After boot, the live module description gains a status line
+(`Status: <engine>, <n> apps`), so the manager's module card shows which
+engine was detected without opening a log.
 
 ## Installation
 
@@ -124,6 +140,9 @@ and restore `module.prop` from `err`.
 - Disabling this module leaves the official modules disabled, because no
   boot script runs to give them back. Uninstall it to restore their global
   mounts.
+- After changing the Zygisk engine or the root manager, do a **full reboot**:
+  the engine, the map and the status line are all re-detected at boot, but a
+  soft reboot reuses the previous boot's state.
 
 ## Credits
 
